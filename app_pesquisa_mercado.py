@@ -159,9 +159,11 @@ def normalizar_chave_var(nome):
 
 def normalizar_unidade(un_str, padrao="m²"):
     s = sanitizar_texto_celula(un_str).lower()
-    if "ha" in s or "hectare" in s:
+    if not s:
+        return padrao
+    if re.search(r"(?:^|[\s(/])(?:ha|hectares?)(?:$|[\s)/])", s):
         return "ha"
-    if "m" in s:
+    if re.search(r"(?:^|[\s(/])(?:m²|m2|metros?\s*quadrados?)(?:$|[\s)/])", s) or s == "m":
         return "m²"
     return padrao
 
@@ -449,7 +451,8 @@ def converter_para_float_validado(texto, permitir_milhar_ponto=True):
         if math.isnan(val_f) or math.isinf(val_f):
             return 0.0, False
         return val_f, True
-    s = str(texto).replace("R$", "").replace("m²", "").replace("ha", "").strip()
+    s = re.sub(r"^\s*R\$\s*", "", str(texto), flags=re.IGNORECASE)
+    s = re.sub(r"\s*(?:m²|m2|ha)\s*$", "", s, flags=re.IGNORECASE).strip()
     if not s or s.lower() in ("nan", "nat", "none"):
         return 0.0, True
     if "." in s and "," in s:
@@ -737,7 +740,9 @@ def t_critico_80(gl):
     chaves = sorted(tabela.keys())
     for i in range(len(chaves) - 1):
         if chaves[i] < gl < chaves[i + 1]:
-            return tabela[chaves[i]]
+            t1, t2 = tabela[chaves[i]], tabela[chaves[i + 1]]
+            frac = (gl - chaves[i]) / float(chaves[i + 1] - chaves[i])
+            return round(t1 + frac * (t2 - t1), 4)
     return 1.282
 
 
@@ -1119,7 +1124,7 @@ def normalizar_dado(dado, variaveis_config=None, unidade_padrao="m²"):
 class AppPesquisaMercado:
     def __init__(self, root):
         self.root = root
-        self.root.title("ENPROL - Sistema de Pesquisa de Mercado v7.1 (Planilha SISDEA & Geoprocessamento)")
+        self.root.title("ENPROL - Sistema de Pesquisa de Mercado v7.2 (Planilha SISDEA & Geoprocessamento)")
         self.root.geometry("1380x860")
         self.root.minsize(1080, 700)
         self._configurar_estilos()
@@ -1199,7 +1204,11 @@ class AppPesquisaMercado:
             widget.destroy()
         self.painel_lateral_visivel = False
         self.celula_ativa = {"row": None, "col": None, "chave": None}
-        for attr in ("sheet", "lbl_estatisticas", "progress_bar", "lbl_info_mod", "lbl_fx", "txt_fx"):
+        for attr in (
+            "sheet", "lbl_estatisticas", "progress_bar", "lbl_info_mod", "lbl_fx", "txt_fx",
+            "lbl_lat_titulo", "lat_foto1", "lat_foto2", "lbl_thumb1", "lbl_thumb2",
+            "btn_add_dados", "pane_principal", "frame_sheet", "frame_painel_lateral"
+        ):
             if hasattr(self, attr):
                 delattr(self, attr)
 
@@ -1339,7 +1348,7 @@ class AppPesquisaMercado:
         frame_hub = ttk.Frame(self.container_principal, padding=40)
         frame_hub.place(relx=0.5, rely=0.5, anchor="center")
 
-        ttk.Label(frame_hub, text="SISTEMA DE PESQUISA DE MERCADO v7.1", font=("Segoe UI", 18, "bold"), foreground="#1f3c5b").pack(pady=(0, 5))
+        ttk.Label(frame_hub, text="SISTEMA DE PESQUISA DE MERCADO v7.2", font=("Segoe UI", 18, "bold"), foreground="#1f3c5b").pack(pady=(0, 5))
         ttk.Label(frame_hub, text="Planilha SISDEA • Mapa Interativo • Mapa JPG Multi-Camadas • KML/KMZ • Regressão", font=("Segoe UI", 10), foreground="#555555").pack(pady=(0, 30))
 
         ttk.Button(frame_hub, text="📄  Criar Novo Arquivo / Projeto", style="Hub.TButton", width=48, command=self._popup_escolha_modelo).pack(pady=7)
@@ -1667,12 +1676,15 @@ class AppPesquisaMercado:
     def _commit_editor_ativo(self):
         if not hasattr(self, "sheet"):
             return
+        editor_aberto = False
         try:
             if hasattr(self.sheet, "MT") and getattr(self.sheet.MT, "text_editor", None) is not None:
+                editor_aberto = True
                 self.sheet.MT.close_text_editor(editor_info=None)
         except Exception:
             pass
-        self._sincronizar_matriz_para_dados(reconstruir=False, avisar_invalidos=False)
+        if editor_aberto:
+            self._sincronizar_matriz_para_dados(reconstruir=False, avisar_invalidos=False)
 
     def _sincronizar_matriz_para_dados(self, reconstruir=False, avisar_invalidos=True):
         if not hasattr(self, "sheet") or not hasattr(self, "esquema_colunas"):
@@ -1924,7 +1936,7 @@ class AppPesquisaMercado:
             ),
             fg="#1f3c5b"
         )
-# --- PRÉ-ANÁLISE SISDEA (ESTATÍSTICA + HOMOGENEIZAÇÃO + REGRESSÃO LINEAR MÚLTIPLA) ---
+    # --- PRÉ-ANÁLISE SISDEA (ESTATÍSTICA + HOMOGENEIZAÇÃO + REGRESSÃO LINEAR MÚLTIPLA) ---
     def _janela_analise_estatistica(self):
         self._commit_editor_ativo()
         ativos = [d for d in self.dados_pesquisas if d.get("utilizado", True) and d.get("unitario", 0.0) > 0]
@@ -2425,79 +2437,88 @@ class AppPesquisaMercado:
         self.root.clipboard_append("\n".join(linhas))
         messagebox.showinfo("Copiado", f"{len(self.dados_pesquisas)} linhas copiadas! Basta colar (Ctrl+V) no Excel ou SISDEA.")
 
-    # --- MAPA INTERATIVO HTML (LEAFLET NO NAVEGADOR COM FOTOS, CAMADAS E FILTROS) ---
+    # --- MAPA INTERATIVO HTML (LEAFLET EM THREAD ASSÍNCRONA COM FOTOS, CAMADAS E FILTROS) ---
     def _abrir_mapa_interativo_html(self):
         self._commit_editor_ativo()
         pontos = []
         for d in self.dados_pesquisas:
             lat, lon = utm_para_latlon(d.get("zona_utm", "22K"), d.get("coord_e", ""), d.get("coord_s", ""))
             if lat is not None and lon is not None:
-                pontos.append((d, lat, lon))
+                pontos.append((copy.deepcopy(d), lat, lon))
 
         if not pontos:
             messagebox.showwarning("Mapa Interativo", "Nenhuma amostra possui coordenadas UTM válidas (Coord. E e Coord. S).")
             return
 
-        marcadores_js = []
-        for d, lat, lon in pontos:
-            d_id = d["dado_id"]
-            un = d.get("unidade", self.unidade_padrao_projeto)
-            casas = 4 if un == "ha" else 2
-            ativo = bool(d.get("utilizado", True))
+        vars_snapshot = copy.deepcopy(self.variaveis_config)
+        un_pad_snapshot = self.unidade_padrao_projeto
+        proj_path_snapshot = self.caminho_projeto_atual
 
-            foto_b64_html = ""
-            for cf in ("foto1", "foto2"):
-                src = d.get(cf, "")
-                if not src:
-                    continue
-                stream = self._baixar_imagem(src)
-                if stream:
-                    b64 = base64.b64encode(stream.getvalue()).decode("ascii")
-                    foto_b64_html += f'<img src="data:image/jpeg;base64,{b64}" style="width:100%;max-height:160px;object-fit:cover;border-radius:6px;margin:6px 0;border:1px solid #cbd5e1;"/>'
+        if hasattr(self, "lbl_estatisticas"):
+            self.lbl_estatisticas.config(text=f"🌐 Preparando mapa interativo ({len(pontos)} pontos e fotos)...", fg="#1f3c5b")
 
-            link_html = ""
-            lk = d.get("link", "").strip()
-            if lk:
-                href = lk if lk.startswith(("http://", "https://")) else f"https://{lk}"
-                link_html = f'<div style="margin-top:6px;"><a href="{xml_escape(href)}" target="_blank" style="color:#1d4ed8;font-weight:bold;text-decoration:none;">🔗 Abrir Anúncio Original</a></div>'
+        def worker_mapa_html():
+            try:
+                marcadores_js = []
+                for d, lat, lon in pontos:
+                    d_id = d["dado_id"]
+                    un = d.get("unidade", un_pad_snapshot)
+                    casas = 4 if un == "ha" else 2
+                    ativo = bool(d.get("utilizado", True))
 
-            extras_html = ""
-            for v_cfg in self.variaveis_config:
-                vv = d.get("variaveis_extras", {}).get(v_cfg["nome"], "")
-                if vv:
-                    extras_html += f"<div><b>{xml_escape(v_cfg['nome'])}:</b> {xml_escape(vv)}</div>"
+                    foto_b64_html = ""
+                    for cf in ("foto1", "foto2"):
+                        src_f = d.get(cf, "")
+                        if not src_f:
+                            continue
+                        stream = self._baixar_imagem(src_f, caminho_projeto_base=proj_path_snapshot)
+                        if stream:
+                            b64 = base64.b64encode(stream.getvalue()).decode("ascii")
+                            foto_b64_html += f'<img src="data:image/jpeg;base64,{b64}" style="width:100%;max-height:160px;object-fit:cover;border-radius:6px;margin:6px 0;border:1px solid #cbd5e1;"/>'
 
-            popup_html = (
-                f'<div style="font-family:Segoe UI,Arial,sans-serif;font-size:12px;width:290px;color:#1e293b;">'
-                f'<div style="background:{"#1f3c5b" if ativo else "#64748b"};color:#fff;padding:6px 10px;border-radius:6px 6px 0 0;font-weight:bold;">'
-                f'Pesquisa {d_id:02d}{"" if ativo else " (Descartada)"}</div>'
-                f'<div style="padding:8px;border:1px solid #cbd5e1;border-top:none;border-radius:0 0 6px 6px;">'
-                f'{foto_b64_html}'
-                f'<div><b>Logradouro:</b> {xml_escape(d.get("endereco", ""))}</div>'
-                f'<div><b>Município:</b> {xml_escape(d.get("municipio", ""))}</div>'
-                f'<div><b>Área:</b> {formatar_numero_br(d.get("area_terreno", 0.0), casas)} {xml_escape(un)}</div>'
-                f'<div><b>Valor:</b> R$ {formatar_moeda_br(d.get("valor_total", 0.0))}</div>'
-                f'<div><b>Unitário:</b> <span style="color:#0f766e;font-weight:bold;">R$ {formatar_moeda_br(d.get("unitario", 0.0))}/{xml_escape(un)}</span></div>'
-                f'{extras_html}'
-                f'<div style="color:#64748b;font-size:11px;margin-top:4px;">UTM: {xml_escape(d.get("zona_utm", ""))} {xml_escape(d.get("coord_e", ""))} E / {xml_escape(d.get("coord_s", ""))} S</div>'
-                f'{link_html}</div></div>'
-            )
+                    link_html = ""
+                    lk = d.get("link", "").strip()
+                    if lk:
+                        href = lk if lk.startswith(("http://", "https://")) else f"https://{lk}"
+                        link_html = f'<div style="margin-top:6px;"><a href="{xml_escape(href)}" target="_blank" style="color:#1d4ed8;font-weight:bold;text-decoration:none;">🔗 Abrir Anúncio Original</a></div>'
 
-            marcadores_js.append({
-                "id": d_id,
-                "label": f"D.{d_id:02d}",
-                "lat": lat,
-                "lon": lon,
-                "ativo": ativo,
-                "municipio": d.get("municipio", ""),
-                "unitario": f"R$ {formatar_moeda_br(d.get('unitario', 0.0))}/{un}",
-                "popup": popup_html
-            })
+                    extras_html = ""
+                    for v_cfg in vars_snapshot:
+                        vv = d.get("variaveis_extras", {}).get(v_cfg["nome"], "")
+                        if vv:
+                            extras_html += f"<div><b>{xml_escape(v_cfg['nome'])}:</b> {xml_escape(vv)}</div>"
 
-        html_path = os.path.join(CONFIG_DIR, "mapa_interativo_enprol.html")
-        dados_json_js = json.dumps(marcadores_js, ensure_ascii=False)
+                    popup_html = (
+                        f'<div style="font-family:Segoe UI,Arial,sans-serif;font-size:12px;width:290px;color:#1e293b;">'
+                        f'<div style="background:{"#1f3c5b" if ativo else "#64748b"};color:#fff;padding:6px 10px;border-radius:6px 6px 0 0;font-weight:bold;">'
+                        f'Pesquisa {d_id:02d}{"" if ativo else " (Descartada)"}</div>'
+                        f'<div style="padding:8px;border:1px solid #cbd5e1;border-top:none;border-radius:0 0 6px 6px;">'
+                        f'{foto_b64_html}'
+                        f'<div><b>Logradouro:</b> {xml_escape(d.get("endereco", ""))}</div>'
+                        f'<div><b>Município:</b> {xml_escape(d.get("municipio", ""))}</div>'
+                        f'<div><b>Área:</b> {formatar_numero_br(d.get("area_terreno", 0.0), casas)} {xml_escape(un)}</div>'
+                        f'<div><b>Valor:</b> R$ {formatar_moeda_br(d.get("valor_total", 0.0))}</div>'
+                        f'<div><b>Unitário:</b> <span style="color:#0f766e;font-weight:bold;">R$ {formatar_moeda_br(d.get("unitario", 0.0))}/{xml_escape(un)}</span></div>'
+                        f'{extras_html}'
+                        f'<div style="color:#64748b;font-size:11px;margin-top:4px;">UTM: {xml_escape(d.get("zona_utm", ""))} {xml_escape(d.get("coord_e", ""))} E / {xml_escape(d.get("coord_s", ""))} S</div>'
+                        f'{link_html}</div></div>'
+                    )
 
-        html_doc = f"""<!DOCTYPE html>
+                    marcadores_js.append({
+                        "id": d_id,
+                        "label": f"D.{d_id:02d}",
+                        "lat": lat,
+                        "lon": lon,
+                        "ativo": ativo,
+                        "municipio": d.get("municipio", ""),
+                        "unitario": f"R$ {formatar_moeda_br(d.get('unitario', 0.0))}/{un}",
+                        "popup": popup_html
+                    })
+
+                html_path = os.path.join(CONFIG_DIR, "mapa_interativo_enprol.html")
+                dados_json_js = json.dumps(marcadores_js, ensure_ascii=False)
+
+                html_doc = f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8"/>
@@ -2594,12 +2615,16 @@ function filtrar() {{
 </body>
 </html>"""
 
-        try:
-            with open(html_path, "w", encoding="utf-8") as f:
-                f.write(html_doc)
-            webbrowser.open(f"file:///{os.path.abspath(html_path).replace(os.sep, '/')}")
-        except Exception as e:
-            messagebox.showerror("Erro ao Abrir Mapa Interativo", str(e))
+                with open(html_path, "w", encoding="utf-8") as f:
+                    f.write(html_doc)
+                webbrowser.open(f"file:///{os.path.abspath(html_path).replace(os.sep, '/')}")
+                self.root.after(0, self._atualizar_estatisticas_e_destaques)
+            except Exception as e:
+                logging.exception("Erro ao gerar mapa interativo HTML")
+                self.root.after(0, lambda err=e: messagebox.showerror("Erro ao Abrir Mapa Interativo", str(err)))
+                self.root.after(0, self._atualizar_estatisticas_e_destaques)
+
+        threading.Thread(target=worker_mapa_html, daemon=True).start()
 
     # --- EXPORTAÇÃO KML / KMZ (GOOGLE EARTH COM ALFINETE AMARELO, LINK E FOTO) ---
     def _exportar_kmz_kml(self):
@@ -2764,7 +2789,7 @@ function filtrar() {{
             except Exception:
                 pass
         try:
-            r_t = requests.get(url_t, headers={"User-Agent": "ENPROL-PesquisaMercado/7.1"}, timeout=4)
+            r_t = requests.get(url_t, headers={"User-Agent": "ENPROL-PesquisaMercado/7.2"}, timeout=4)
             if r_t.status_code == 200:
                 im = Image.open(io.BytesIO(r_t.content)).convert("RGBA")
                 try:
@@ -3918,12 +3943,12 @@ function filtrar() {{
         if not caminho:
             return False
         dir_origem_anterior = os.path.dirname(self.caminho_projeto_atual) if self.caminho_projeto_atual else None
-        self.caminho_projeto_atual = caminho
-        pasta_anexos = self._obter_pasta_anexos_projeto()
+        pasta_anexos = f"{os.path.splitext(caminho)[0]}_anexos"
         dir_proj = os.path.dirname(caminho)
+        pesquisas_para_salvar = copy.deepcopy(self.dados_pesquisas)
 
         falhas_fotos = []
-        for d in self.dados_pesquisas:
+        for d in pesquisas_para_salvar:
             for cf in ("foto1", "foto2"):
                 orig = self._resolver_caminho_foto(d.get(cf, ""), dir_base_override=dir_origem_anterior)
                 if orig and os.path.exists(orig) and not orig.startswith(("http://", "https://")):
@@ -3947,11 +3972,13 @@ function filtrar() {{
             "campos_opcionais": self.campos_opcionais,
             "config_word": self.config_word,
             "variaveis_config": self.variaveis_config,
-            "pesquisas": self.dados_pesquisas
+            "pesquisas": pesquisas_para_salvar
         }
 
         try:
             salvar_json_atomico(caminho, payload, criar_backup=True)
+            self.caminho_projeto_atual = caminho
+            self.dados_pesquisas = pesquisas_para_salvar
             self.alteracoes_pendentes = False
             self._atualizar_rotulo_topo()
             self._autosave()
@@ -4043,6 +4070,12 @@ function filtrar() {{
         ).pack(anchor="w", padx=12, pady=(10, 6))
 
         cols_prev = list(df.columns)[:10]
+        ttk.Label(
+            janela,
+            text=f"Prévia: mostrando {min(15, len(df))} de {len(df)} linha(s) e {len(cols_prev)} de {len(df.columns)} coluna(s). Todas as linhas e colunas mapeadas serão importadas.",
+            font=("Segoe UI", 8),
+            foreground="#475569"
+        ).pack(anchor="w", padx=12, pady=(0, 4))
         tree = ttk.Treeview(janela, columns=cols_prev, show="headings", height=12)
         for col in cols_prev:
             tree.heading(col, text=str(col))
@@ -4218,8 +4251,8 @@ function filtrar() {{
 
         messagebox.showinfo("Sucesso", "Planilha Excel (SISDEA) formatada e exportada com sucesso!")
 
-    # --- EXPORTAÇÃO WORD (SEGURA CONTRA SSRF E CONCORRÊNCIA) ---
-    def _baixar_imagem(self, caminho_ou_url):
+    # --- EXPORTAÇÃO WORD (SEGURA CONTRA SSRF, THREAD-SAFE E MODELO COPASA CORRIGIDO) ---
+    def _baixar_imagem(self, caminho_ou_url, caminho_projeto_base=None):
         if not caminho_ou_url:
             return None
         url = normalizar_url_gdrive(caminho_ou_url)
@@ -4251,7 +4284,8 @@ function filtrar() {{
                     buf.seek(0)
                     return redimensionar_e_corrigir_imagem(buf)
             else:
-                real = self._resolver_caminho_foto(url)
+                dir_override = os.path.dirname(caminho_projeto_base) if caminho_projeto_base else None
+                real = self._resolver_caminho_foto(url, dir_base_override=dir_override)
                 if real and os.path.exists(real):
                     return redimensionar_e_corrigir_imagem(real)
         except Exception as e:
@@ -4277,6 +4311,11 @@ function filtrar() {{
                 return
             so_ativos = (resp is False)
 
+        lista = [d for d in self.dados_pesquisas if (not so_ativos or d.get("utilizado", True))]
+        if not lista:
+            messagebox.showwarning("Nenhuma Pesquisa Selecionada", "Não há nenhuma pesquisa marcada como utilizada (☑) para exportar.")
+            return
+
         caminho = filedialog.asksaveasfilename(defaultextension=".docx", filetypes=[("Documento Word", "*.docx")])
         if not caminho:
             return
@@ -4285,13 +4324,12 @@ function filtrar() {{
             self.progress_bar.pack(fill="x", padx=8, pady=2)
             self.progress_bar["value"] = 0
 
-        lista = [d for d in self.dados_pesquisas if (not so_ativos or d.get("utilizado", True))]
         threading.Thread(
             target=self._processar_geracao_word,
             args=(
                 caminho, copy.deepcopy(lista), copy.deepcopy(self.variaveis_config),
                 self.modelo_ativo, self.finalidade_ativa, copy.deepcopy(self.campos_opcionais),
-                copy.deepcopy(self.config_word)
+                copy.deepcopy(self.config_word), self.caminho_projeto_atual
             ),
             daemon=True
         ).start()
@@ -4310,13 +4348,32 @@ function filtrar() {{
         except Exception:
             paragrafo.add_run("[ Erro ao inserir imagem ]")
 
-    def _processar_geracao_word(self, caminho, dados_lista, variaveis_lista, modelo_sel, finalidade_sel, campos_opc, cfg_word):
+    def _processar_geracao_word(
+        self, caminho, dados_lista, variaveis_lista, modelo_sel, finalidade_sel,
+        campos_opc, cfg_word, caminho_projeto_snapshot=None
+    ):
         try:
             doc = Document()
             total = len(dados_lista)
             logo_enp = os.path.join(BASE_DIR, "logo_enprol.png")
             logo_cop = os.path.join(BASE_DIR, "logo_copasa.png")
             is_aluguel = (finalidade_sel == "ALUGUEL")
+
+            def add_line(p, label, val):
+                r1 = p.add_run(label)
+                r1.bold = True
+                r1.font.name = "Arial"
+                r1.font.size = Pt(10)
+                r2 = p.add_run(f" {val}\n")
+                r2.font.name = "Arial"
+                r2.font.size = Pt(10)
+
+            def obter_extra_flexivel(extras_dict, prefixos):
+                for k, v in extras_dict.items():
+                    kl = normalizar_chave_var(k)
+                    if any(kl.startswith(pref) for pref in prefixos):
+                        return v
+                return ""
 
             section = doc.sections[0]
             if cfg_word.get("rodape"):
@@ -4339,8 +4396,11 @@ function filtrar() {{
                 pgMar.addnext(pgBrd) if pgMar is not None else sectPr.append(pgBrd)
 
                 hdr = section.header
-                if hdr.paragraphs and not hdr.paragraphs[0].text:
-                    hdr.paragraphs[0]._element.get_parent().remove(hdr.paragraphs[0]._element)
+                if hdr.paragraphs and not hdr.paragraphs[0].text.strip():
+                    p_vazio = hdr.paragraphs[0]._element
+                    pai = p_vazio.getparent()
+                    if pai is not None:
+                        pai.remove(p_vazio)
 
                 t_logos = hdr.add_table(rows=1, cols=2, width=Inches(5.90))
                 t_logos.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -4408,10 +4468,6 @@ function filtrar() {{
                     p_dados = c_dados.paragraphs[0]
                     p_dados.paragraph_format.line_spacing = 1.08; p_dados.paragraph_format.space_before = Pt(2); p_dados.paragraph_format.space_after = Pt(0)
 
-                    def add_line(p, label, val):
-                        r1 = p.add_run(label); r1.bold = True; r1.font.name = "Arial"; r1.font.size = Pt(10)
-                        r2 = p.add_run(f" {val}\n"); r2.font.name = "Arial"; r2.font.size = Pt(10)
-
                     zona_s = f"{dado.get('zona_utm', '').strip()} " if dado.get("zona_utm") else ""
                     ce, cs = dado.get("coord_e", ""), dado.get("coord_s", "")
                     coord_txt = f"{zona_s}{ce} m E / {cs} m S" if (ce or cs) else ""
@@ -4452,13 +4508,17 @@ function filtrar() {{
                         add_line(p_dados, "Município:", dado.get("municipio", ""))
                         p_dados.add_run("\n")
                         extras = dado.get("variaveis_extras", {})
-                        add_line(p_dados, "Informações:", extras.get("Informações", ""))
+                        val_info = extras.get("Informações") or obter_extra_flexivel(extras, ("informa", "obs"))
+                        val_frente = extras.get("Frente") or obter_extra_flexivel(extras, ("frente", "testada"))
+                        val_via = extras.get("Via de acesso") or obter_extra_flexivel(extras, ("via", "acesso"))
+
+                        add_line(p_dados, "Informações:", val_info)
                         p_dados.add_run("\n")
                         add_line(p_dados, "Área Terreno:", f"{formatar_numero_br(dado.get('area_terreno', 0.0), 4 if un == 'ha' else 2)} {un}")
                         if campos_opc.get("area_construida", True): add_line(p_dados, "Área Construída:", f"{formatar_numero_br(dado.get('area_construida', 0.0), 2)} m²")
-                        add_line(p_dados, "Frente:", extras.get("Frente", ""))
+                        add_line(p_dados, "Frente:", val_frente)
                         p_dados.add_run("\n")
-                        add_line(p_dados, "Via de acesso:", extras.get("Via de acesso", ""))
+                        add_line(p_dados, "Via de acesso:", val_via)
                         add_line(p_dados, "Coordenadas UTM:", coord_txt)
                         p_dados.add_run("\n")
                         add_line(p_dados, "Valor Unitário Locação:" if is_aluguel else "Valor Unitário:", f"R$/{un} {formatar_numero_br(dado.get('unitario', 0.0), 2)}")
@@ -4466,7 +4526,8 @@ function filtrar() {{
                         p_dados.add_run("\n")
                         add_line(p_dados, "Data:", dado.get("data", data_hoje_br()))
 
-                    img1, img2 = self._baixar_imagem(dado.get("foto1")), self._baixar_imagem(dado.get("foto2"))
+                    img1 = self._baixar_imagem(dado.get("foto1"), caminho_projeto_base=caminho_projeto_snapshot)
+                    img2 = self._baixar_imagem(dado.get("foto2"), caminho_projeto_base=caminho_projeto_snapshot)
                     p_foto = c_foto.paragraphs[0]; p_foto.alignment = WD_ALIGN_PARAGRAPH.CENTER
                     max_w = 3.25 if modelo_sel == "COPASA" else 2.75
                     if img1 and img2:
@@ -4481,7 +4542,9 @@ function filtrar() {{
                     if modelo_sel == "COPASA":
                         inserir_ordenado(c_dados._tc.get_or_add_tcPr(), parse_xml(f'<w:tcBorders {nsdecls("w")}><w:bottom w:val="nil"/><w:right w:val="nil"/></w:tcBorders>'), SUC_TCPR)
                         inserir_ordenado(c_foto._tc.get_or_add_tcPr(), parse_xml(f'<w:tcBorders {nsdecls("w")}><w:left w:val="nil"/><w:bottom w:val="nil"/></w:tcBorders>'), SUC_TCPR)
-                        c_m = tabela.add_row().cells[0].merge(tabela.rows[-1].cells[1]); c_m.width = Inches(6.37)
+                        nova_linha = tabela.add_row()
+                        c_m = nova_linha.cells[0].merge(nova_linha.cells[1])
+                        c_m.width = Inches(6.37)
                         inserir_ordenado(c_m._tc.get_or_add_tcPr(), parse_xml(f'<w:tcBorders {nsdecls("w")}><w:top w:val="nil"/></w:tcBorders>'), SUC_TCPR)
                         p_lbl = c_m.paragraphs[0]; p_lbl.alignment = WD_ALIGN_PARAGRAPH.CENTER; p_lbl.paragraph_format.space_before = Pt(4); p_lbl.paragraph_format.space_after = Pt(4)
                         rn = p_lbl.add_run(f"Pesquisa {d_id:02d}{sufixo}"); rn.font.name = "Arial"; rn.font.size = Pt(10)
@@ -4492,6 +4555,7 @@ function filtrar() {{
             doc.save(caminho)
             self.fila_eventos_ui.put(("concluido", None))
         except Exception as e:
+            logging.exception("Erro durante a geração do documento Word")
             self.fila_eventos_ui.put(("erro", e))
 
     def _atualizar_progresso(self, valor):
