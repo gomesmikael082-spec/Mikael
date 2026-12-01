@@ -1,193 +1,261 @@
-import sqlite3
-import hashlib
-import os
+import sys
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QMessageBox, QFrame,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView
+)
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+import database
 
-DB_PATH = "qualidade_obras.db"
 
-def hash_senha(senha: str) -> str:
-    return hashlib.sha256(senha.encode("utf-8")).hexdigest()
+class TelaLogin(QWidget):
+    def __init__(self, on_login_sucesso):
+        super().__init__()
+        self.on_login_sucesso = on_login_sucesso
+        self.setWindowTitle("Gestão da Qualidade em Obras - Login (v0.1)")
+        self.setFixedSize(420, 340)
+        self.montar_ui()
 
-def conectar():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    def montar_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(35, 30, 35, 30)
+        layout.setSpacing(12)
 
-def inicializar_banco():
-    conn = conectar()
-    cur = conn.cursor()
+        titulo = QLabel("GESTÃO DA QUALIDADE")
+        titulo.setFont(QFont("Segoe UI", 16, QFont.Bold))
+        titulo.setAlignment(Qt.AlignCenter)
+        titulo.setStyleSheet("color: #1B365D;")
 
-    # 1. Empresas
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS empresas (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nome TEXT NOT NULL,
-        cnpj TEXT,
-        logo_path TEXT
-    )
-    """)
+        subtitulo = QLabel("Vistorias e Controle de Não Conformidades")
+        subtitulo.setAlignment(Qt.AlignCenter)
+        subtitulo.setStyleSheet("color: #555; margin-bottom: 10px;")
 
-    # 2. Usuários e Perfis
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS usuarios (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        empresa_id INTEGER,
-        nome TEXT NOT NULL,
-        login TEXT UNIQUE NOT NULL,
-        senha_hash TEXT NOT NULL,
-        perfil TEXT NOT NULL, -- Administrador, Gestor, Tecnico_Qualidade, Responsavel_Tecnico, Equipe_Executora, Cliente
-        ativo INTEGER DEFAULT 1,
-        FOREIGN KEY (empresa_id) REFERENCES empresas(id)
-    )
-    """)
+        self.input_login = QLineEdit()
+        self.input_login.setPlaceholderText("Usuário (ex: admin, lara, bothanic)")
+        self.input_login.setMinimumHeight(36)
 
-    # 3. Obras
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS obras (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        empresa_id INTEGER,
-        codigo TEXT NOT NULL,
-        nome TEXT NOT NULL,
-        cliente TEXT,
-        endereco TEXT,
-        construtora TEXT,
-        responsavel_tecnico TEXT,
-        status TEXT DEFAULT 'Em andamento',
-        FOREIGN KEY (empresa_id) REFERENCES empresas(id)
-    )
-    """)
+        self.input_senha = QLineEdit()
+        self.input_senha.setPlaceholderText("Senha (padrão: 1234)")
+        self.input_senha.setEchoMode(QLineEdit.Password)
+        self.input_senha.setMinimumHeight(36)
+        self.input_senha.returnPressed.connect(self.fazer_login)
 
-    # 4. Locais (Hierarquia: Torre / Bloco / Pavimento / Ambiente)
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS locais (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        obra_id INTEGER NOT NULL,
-        torre_bloco TEXT,
-        pavimento TEXT,
-        unidade_ambiente TEXT,
-        FOREIGN KEY (obra_id) REFERENCES obras(id) ON DELETE CASCADE
-    )
-    """)
+        btn_entrar = QPushButton("Entrar no Sistema")
+        btn_entrar.setMinimumHeight(40)
+        btn_entrar.setCursor(Qt.PointingHandCursor)
+        btn_entrar.setStyleSheet("""
+            QPushButton {
+                background-color: #1B365D;
+                color: white;
+                font-weight: bold;
+                border-radius: 5px;
+                font-size: 14px;
+            }
+            QPushButton:hover {
+                background-color: #274B80;
+            }
+        """)
+        btn_entrar.clicked.connect(self.fazer_login)
 
-    # 5. Vistorias
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS vistorias (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        obra_id INTEGER NOT NULL,
-        codigo TEXT NOT NULL, -- Ex: V-001
-        data_vistoria TEXT NOT NULL,
-        tipo_vistoria TEXT DEFAULT 'Qualidade',
-        responsavel_tecnico TEXT,
-        responsavel_vistoria_id INTEGER,
-        status TEXT DEFAULT 'Aberta',
-        FOREIGN KEY (obra_id) REFERENCES obras(id),
-        FOREIGN KEY (responsavel_vistoria_id) REFERENCES usuarios(id)
-    )
-    """)
+        dica = QLabel("Perfis de teste: admin | lara | fernanda | bothanic (Senha: 1234)")
+        dica.setAlignment(Qt.AlignCenter)
+        dica.setStyleSheet("color: #777; font-size: 11px; margin-top: 8px;")
 
-    # 6. Serviços Analisados
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS servicos (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        vistoria_id INTEGER NOT NULL,
-        numero_servico TEXT NOT NULL, -- Ex: 001, 002
-        descricao TEXT NOT NULL,
-        local_descricao TEXT,
-        data_analise TEXT,
-        gerou_pendencia INTEGER DEFAULT 0,
-        FOREIGN KEY (vistoria_id) REFERENCES vistorias(id) ON DELETE CASCADE
-    )
-    """)
+        layout.addWidget(titulo)
+        layout.addWidget(subtitulo)
+        layout.addWidget(QLabel("Usuário:"))
+        layout.addWidget(self.input_login)
+        layout.addWidget(QLabel("Senha:"))
+        layout.addWidget(self.input_senha)
+        layout.addSpacing(8)
+        layout.addWidget(btn_entrar)
+        layout.addWidget(dica)
 
-    # 7. Pendências e Não Conformidades
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS pendencias (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        vistoria_id INTEGER NOT NULL,
-        servico_id INTEGER,
-        obra_id INTEGER NOT NULL,
-        numero_pendencia TEXT NOT NULL, -- Ex: P-N°001
-        data_identificacao TEXT NOT NULL,
-        local_completo TEXT,
-        servico_titulo TEXT,
-        descricao_defeito TEXT,
-        correcao_necessaria TEXT,
-        responsavel_correcao TEXT,
-        prazo TEXT DEFAULT 'Definir com o técnico responsável',
-        prioridade TEXT DEFAULT 'Média', -- Alta, Média, Baixa (única)
-        status TEXT DEFAULT 'Aberta', -- Aberta, Encaminhada, Em correção, Aguardando retorno, Em validação, Aprovada, Reprovada
-        autor_id INTEGER,
-        FOREIGN KEY (vistoria_id) REFERENCES vistorias(id),
-        FOREIGN KEY (servico_id) REFERENCES servicos(id),
-        FOREIGN KEY (obra_id) REFERENCES obras(id),
-        FOREIGN KEY (autor_id) REFERENCES usuarios(id)
-    )
-    """)
+    def fazer_login(self):
+        usuario = database.autenticar_usuario(self.input_login.text(), self.input_senha.text())
+        if usuario:
+            self.on_login_sucesso(usuario)
+            self.close()
+        else:
+            QMessageBox.warning(self, "Acesso Negado", "Usuário ou senha inválidos.")
 
-    # 8. Fotografias (Antes e Depois)
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS fotografias (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        pendencia_id INTEGER,
-        servico_id INTEGER,
-        tipo TEXT NOT NULL, -- 'SERVICO', 'ANTES', 'DEPOIS'
-        caminho_arquivo TEXT NOT NULL,
-        legenda TEXT,
-        data_registro TEXT,
-        FOREIGN KEY (pendencia_id) REFERENCES pendencias(id) ON DELETE CASCADE,
-        FOREIGN KEY (servico_id) REFERENCES servicos(id) ON DELETE CASCADE
-    )
-    """)
 
-    # 9. Acompanhamento / Vistoria de Retorno e Validação
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS retornos_validacoes (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        pendencia_id INTEGER NOT NULL,
-        data_retorno TEXT NOT NULL,
-        situacao_encontrada TEXT NOT NULL, -- Corrigida, Parcialmente corrigida, Não corrigida, Prazo prorrogado
-        observacoes TEXT,
-        data_conclusao TEXT,
-        validacao_qualidade TEXT, -- Pendente, Aprovada, Reprovada
-        validador_id INTEGER,
-        FOREIGN KEY (pendencia_id) REFERENCES pendencias(id) ON DELETE CASCADE,
-        FOREIGN KEY (validador_id) REFERENCES usuarios(id)
-    )
-    """)
+class JanelaPrincipal(QMainWindow):
+    def __init__(self, usuario: dict):
+        super().__init__()
+        self.usuario = usuario
+        self.setWindowTitle(f"Sistema de Qualidade em Obras v0.1 — {usuario['nome']} ({usuario['perfil']})")
+        self.resize(1180, 720)
+        self.montar_ui()
 
-    # Seed inicial se estiver vazio
-    cur.execute("SELECT COUNT(*) FROM usuarios")
-    if cur.fetchone()[0] == 0:
-        cur.execute("INSERT INTO empresas (nome, cnpj) VALUES (?, ?)", ("BEC ENGENHARIA LTDA", "00.000.000/0001-00"))
-        emp_id = cur.lastrowid
+    def montar_ui(self):
+        container = QWidget()
+        self.setCentralWidget(container)
+        layout_principal = QHBoxLayout(container)
+        layout_principal.setContentsMargins(0, 0, 0, 0)
+        layout_principal.setSpacing(0)
 
-        usuarios_iniciais = [
-            (emp_id, "Administrador Geral", "admin", hash_senha("1234"), "Administrador"),
-            (emp_id, "Téc. Lara Cauane", "lara", hash_senha("1234"), "Tecnico_Qualidade"),
-            (emp_id, "Téc. Fernanda Thalia", "fernanda", hash_senha("1234"), "Responsavel_Tecnico"),
-            (emp_id, "Equipe Bothanic", "bothanic", hash_senha("1234"), "Equipe_Executora"),
+        # Menu Lateral
+        sidebar = QFrame()
+        sidebar.setFixedWidth(230)
+        sidebar.setStyleSheet("background-color: #1B365D; color: white;")
+        layout_menu = QVBoxLayout(sidebar)
+        layout_menu.setContentsMargins(12, 20, 12, 20)
+        layout_menu.setSpacing(8)
+
+        lbl_app = QLabel("QUALIDADE OBRAS\nVersão 0.1")
+        lbl_app.setFont(QFont("Segoe UI", 13, QFont.Bold))
+        lbl_app.setStyleSheet("color: #FFFFFF; padding-bottom: 15px; border-bottom: 1px solid #355687;")
+        layout_menu.addWidget(lbl_app)
+
+        lbl_user = QLabel(f"Usuário: {self.usuario['nome']}\nPerfil: {self.usuario['perfil']}")
+        lbl_user.setStyleSheet("color: #B8CCE4; font-size: 11px; margin-bottom: 10px;")
+        layout_menu.addWidget(lbl_user)
+
+        self.stack = QStackedWidget()
+        self.botoes_menu = []
+
+        paginas = [
+            ("Dashboard", self.criar_pagina_dashboard()),
+            ("Obras e Locais", self.criar_pagina_obras()),
+            ("Vistorias", self.criar_pagina_placeholder("Módulo de Vistorias (V-001...) — Próximo passo")),
+            ("Pendências (NC)", self.criar_pagina_placeholder("Módulo de Pendências e Não Conformidades — Próximo passo")),
+            ("Relatórios (Word/PDF)", self.criar_pagina_placeholder("Gerador de Relatórios BEC Engenharia — Próximo passo")),
         ]
-        cur.executemany("""
-            INSERT INTO usuarios (empresa_id, nome, login, senha_hash, perfil)
-            VALUES (?, ?, ?, ?, ?)
-        """, usuarios_iniciais)
 
-        cur.execute("""
-            INSERT INTO obras (empresa_id, codigo, nome, cliente, construtora, responsavel_tecnico)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (emp_id, "OB-001", "Mlar Kennedy", "Mlar Empreendimentos", "BEC Engenharia", "Téc. Fernanda Thalia"))
+        # Controle de permissão: apenas Administrador vê Configurações/Usuários
+        if self.usuario["perfil"] == "Administrador":
+            paginas.append(("Usuários e Permissões", self.criar_pagina_usuarios()))
 
-    conn.commit()
-    conn.close()
+        for idx, (nome_btn, widget_pag) in enumerate(paginas):
+            btn = QPushButton(nome_btn)
+            btn.setMinimumHeight(40)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet("""
+                QPushButton {
+                    text-align: left;
+                    padding-left: 12px;
+                    background-color: transparent;
+                    color: white;
+                    border-radius: 4px;
+                    font-size: 13px;
+                }
+                QPushButton:hover {
+                    background-color: #274B80;
+                }
+            """)
+            btn.clicked.connect(lambda checked, i=idx: self.stack.setCurrentIndex(i))
+            layout_menu.addWidget(btn)
+            self.stack.addWidget(widget_pag)
 
-def autenticar_usuario(login: str, senha: str):
-    conn = conectar()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT id, empresa_id, nome, login, perfil
-        FROM usuarios
-        WHERE login = ? AND senha_hash = ? AND ativo = 1
-    """, (login.strip(), hash_senha(senha)))
-    user = cur.fetchone()
-    conn.close()
-    return dict(user) if user else None
+        layout_menu.addStretch()
+
+        btn_sair = QPushButton("Trocar Usuário / Sair")
+        btn_sair.setMinimumHeight(36)
+        btn_sair.setStyleSheet("background-color: #A62626; color: white; border-radius: 4px;")
+        btn_sair.clicked.connect(self.close)
+        layout_menu.addWidget(btn_sair)
+
+        layout_principal.addWidget(sidebar)
+        layout_principal.addWidget(self.stack)
+
+    def criar_pagina_dashboard(self):
+        pag = QWidget()
+        layout = QVBoxLayout(pag)
+        layout.setContentsMargins(25, 25, 25, 25)
+
+        titulo = QLabel("Painel Geral — Gestão da Qualidade")
+        titulo.setFont(QFont("Segoe UI", 16, QFont.Bold))
+        layout.addWidget(titulo)
+
+        resumo = QLabel(
+            "Bem-vindo à Versão 0.1!\n"
+            "• Banco de dados SQLite inicializado com sucesso.\n"
+            "• Obra padrão carregada: Mlar Kennedy (BEC Engenharia Ltda).\n"
+            "• Use o menu lateral para navegar entre os módulos."
+        )
+        resumo.setStyleSheet("background-color: #F4F6F9; padding: 15px; border-radius: 6px; font-size: 13px;")
+        layout.addWidget(resumo)
+        layout.addStretch()
+        return pag
+
+    def criar_pagina_obras(self):
+        pag = QWidget()
+        layout = QVBoxLayout(pag)
+        layout.setContentsMargins(25, 25, 25, 25)
+
+        titulo = QLabel("Obras Cadastradas")
+        titulo.setFont(QFont("Segoe UI", 15, QFont.Bold))
+        layout.addWidget(titulo)
+
+        tabela = QTableWidget()
+        tabela.setColumnCount(5)
+        tabela.setHorizontalHeaderLabels(["Código", "Obra", "Cliente", "Construtora", "Resp. Técnico"])
+        tabela.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+
+        conn = database.conectar()
+        obras = conn.execute("SELECT codigo, nome, cliente, construtora, responsavel_tecnico FROM obras").fetchall()
+        conn.close()
+
+        tabela.setRowCount(len(obras))
+        for row_idx, obra in enumerate(obras):
+            for col_idx, val in enumerate(obra):
+                tabela.setItem(row_idx, col_idx, QTableWidgetItem(str(val or "")))
+
+        layout.addWidget(tabela)
+        return pag
+
+    def criar_pagina_usuarios(self):
+        pag = QWidget()
+        layout = QVBoxLayout(pag)
+        layout.setContentsMargins(25, 25, 25, 25)
+
+        titulo = QLabel("Usuários e Perfis de Acesso")
+        titulo.setFont(QFont("Segoe UI", 15, QFont.Bold))
+        layout.addWidget(titulo)
+
+        tabela = QTableWidget()
+        tabela.setColumnCount(4)
+        tabela.setHorizontalHeaderLabels(["Nome", "Login", "Perfil", "Status"])
+        tabela.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+
+        conn = database.conectar()
+        users = conn.execute("SELECT nome, login, perfil, ativo FROM usuarios").fetchall()
+        conn.close()
+
+        tabela.setRowCount(len(users))
+        for row_idx, u in enumerate(users):
+            tabela.setItem(row_idx, 0, QTableWidgetItem(u["nome"]))
+            tabela.setItem(row_idx, 1, QTableWidgetItem(u["login"]))
+            tabela.setItem(row_idx, 2, QTableWidgetItem(u["perfil"]))
+            tabela.setItem(row_idx, 3, QTableWidgetItem("Ativo" if u["ativo"] else "Inativo"))
+
+        layout.addWidget(tabela)
+        return pag
+
+    def criar_pagina_placeholder(self, texto: str):
+        pag = QWidget()
+        layout = QVBoxLayout(pag)
+        lbl = QLabel(texto)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setStyleSheet("color: #666; font-size: 15px;")
+        layout.addWidget(lbl)
+        return pag
+
+
+if __name__ == "__main__":
+    database.inicializar_banco()
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+
+    janela_principal = None
+
+    def abrir_sistema(usuario):
+        global janela_principal
+        janela_principal = JanelaPrincipal(usuario)
+        janela_principal.show()
+
+    login = TelaLogin(abrir_sistema)
+    login.show()
+    sys.exit(app.exec())
