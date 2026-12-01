@@ -1,1 +1,193 @@
+import sqlite3
+import hashlib
+import os
 
+DB_PATH = "qualidade_obras.db"
+
+def hash_senha(senha: str) -> str:
+    return hashlib.sha256(senha.encode("utf-8")).hexdigest()
+
+def conectar():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+def inicializar_banco():
+    conn = conectar()
+    cur = conn.cursor()
+
+    # 1. Empresas
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS empresas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nome TEXT NOT NULL,
+        cnpj TEXT,
+        logo_path TEXT
+    )
+    """)
+
+    # 2. Usuários e Perfis
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS usuarios (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_id INTEGER,
+        nome TEXT NOT NULL,
+        login TEXT UNIQUE NOT NULL,
+        senha_hash TEXT NOT NULL,
+        perfil TEXT NOT NULL, -- Administrador, Gestor, Tecnico_Qualidade, Responsavel_Tecnico, Equipe_Executora, Cliente
+        ativo INTEGER DEFAULT 1,
+        FOREIGN KEY (empresa_id) REFERENCES empresas(id)
+    )
+    """)
+
+    # 3. Obras
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS obras (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_id INTEGER,
+        codigo TEXT NOT NULL,
+        nome TEXT NOT NULL,
+        cliente TEXT,
+        endereco TEXT,
+        construtora TEXT,
+        responsavel_tecnico TEXT,
+        status TEXT DEFAULT 'Em andamento',
+        FOREIGN KEY (empresa_id) REFERENCES empresas(id)
+    )
+    """)
+
+    # 4. Locais (Hierarquia: Torre / Bloco / Pavimento / Ambiente)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS locais (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        obra_id INTEGER NOT NULL,
+        torre_bloco TEXT,
+        pavimento TEXT,
+        unidade_ambiente TEXT,
+        FOREIGN KEY (obra_id) REFERENCES obras(id) ON DELETE CASCADE
+    )
+    """)
+
+    # 5. Vistorias
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS vistorias (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        obra_id INTEGER NOT NULL,
+        codigo TEXT NOT NULL, -- Ex: V-001
+        data_vistoria TEXT NOT NULL,
+        tipo_vistoria TEXT DEFAULT 'Qualidade',
+        responsavel_tecnico TEXT,
+        responsavel_vistoria_id INTEGER,
+        status TEXT DEFAULT 'Aberta',
+        FOREIGN KEY (obra_id) REFERENCES obras(id),
+        FOREIGN KEY (responsavel_vistoria_id) REFERENCES usuarios(id)
+    )
+    """)
+
+    # 6. Serviços Analisados
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS servicos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        vistoria_id INTEGER NOT NULL,
+        numero_servico TEXT NOT NULL, -- Ex: 001, 002
+        descricao TEXT NOT NULL,
+        local_descricao TEXT,
+        data_analise TEXT,
+        gerou_pendencia INTEGER DEFAULT 0,
+        FOREIGN KEY (vistoria_id) REFERENCES vistorias(id) ON DELETE CASCADE
+    )
+    """)
+
+    # 7. Pendências e Não Conformidades
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS pendencias (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        vistoria_id INTEGER NOT NULL,
+        servico_id INTEGER,
+        obra_id INTEGER NOT NULL,
+        numero_pendencia TEXT NOT NULL, -- Ex: P-N°001
+        data_identificacao TEXT NOT NULL,
+        local_completo TEXT,
+        servico_titulo TEXT,
+        descricao_defeito TEXT,
+        correcao_necessaria TEXT,
+        responsavel_correcao TEXT,
+        prazo TEXT DEFAULT 'Definir com o técnico responsável',
+        prioridade TEXT DEFAULT 'Média', -- Alta, Média, Baixa (única)
+        status TEXT DEFAULT 'Aberta', -- Aberta, Encaminhada, Em correção, Aguardando retorno, Em validação, Aprovada, Reprovada
+        autor_id INTEGER,
+        FOREIGN KEY (vistoria_id) REFERENCES vistorias(id),
+        FOREIGN KEY (servico_id) REFERENCES servicos(id),
+        FOREIGN KEY (obra_id) REFERENCES obras(id),
+        FOREIGN KEY (autor_id) REFERENCES usuarios(id)
+    )
+    """)
+
+    # 8. Fotografias (Antes e Depois)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS fotografias (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pendencia_id INTEGER,
+        servico_id INTEGER,
+        tipo TEXT NOT NULL, -- 'SERVICO', 'ANTES', 'DEPOIS'
+        caminho_arquivo TEXT NOT NULL,
+        legenda TEXT,
+        data_registro TEXT,
+        FOREIGN KEY (pendencia_id) REFERENCES pendencias(id) ON DELETE CASCADE,
+        FOREIGN KEY (servico_id) REFERENCES servicos(id) ON DELETE CASCADE
+    )
+    """)
+
+    # 9. Acompanhamento / Vistoria de Retorno e Validação
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS retornos_validacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pendencia_id INTEGER NOT NULL,
+        data_retorno TEXT NOT NULL,
+        situacao_encontrada TEXT NOT NULL, -- Corrigida, Parcialmente corrigida, Não corrigida, Prazo prorrogado
+        observacoes TEXT,
+        data_conclusao TEXT,
+        validacao_qualidade TEXT, -- Pendente, Aprovada, Reprovada
+        validador_id INTEGER,
+        FOREIGN KEY (pendencia_id) REFERENCES pendencias(id) ON DELETE CASCADE,
+        FOREIGN KEY (validador_id) REFERENCES usuarios(id)
+    )
+    """)
+
+    # Seed inicial se estiver vazio
+    cur.execute("SELECT COUNT(*) FROM usuarios")
+    if cur.fetchone()[0] == 0:
+        cur.execute("INSERT INTO empresas (nome, cnpj) VALUES (?, ?)", ("BEC ENGENHARIA LTDA", "00.000.000/0001-00"))
+        emp_id = cur.lastrowid
+
+        usuarios_iniciais = [
+            (emp_id, "Administrador Geral", "admin", hash_senha("1234"), "Administrador"),
+            (emp_id, "Téc. Lara Cauane", "lara", hash_senha("1234"), "Tecnico_Qualidade"),
+            (emp_id, "Téc. Fernanda Thalia", "fernanda", hash_senha("1234"), "Responsavel_Tecnico"),
+            (emp_id, "Equipe Bothanic", "bothanic", hash_senha("1234"), "Equipe_Executora"),
+        ]
+        cur.executemany("""
+            INSERT INTO usuarios (empresa_id, nome, login, senha_hash, perfil)
+            VALUES (?, ?, ?, ?, ?)
+        """, usuarios_iniciais)
+
+        cur.execute("""
+            INSERT INTO obras (empresa_id, codigo, nome, cliente, construtora, responsavel_tecnico)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (emp_id, "OB-001", "Mlar Kennedy", "Mlar Empreendimentos", "BEC Engenharia", "Téc. Fernanda Thalia"))
+
+    conn.commit()
+    conn.close()
+
+def autenticar_usuario(login: str, senha: str):
+    conn = conectar()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, empresa_id, nome, login, perfil
+        FROM usuarios
+        WHERE login = ? AND senha_hash = ? AND ativo = 1
+    """, (login.strip(), hash_senha(senha)))
+    user = cur.fetchone()
+    conn.close()
+    return dict(user) if user else None
